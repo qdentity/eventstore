@@ -1,7 +1,7 @@
 defmodule EventStore.Subscriptions.SubscriptionLockingTest do
   use EventStore.StorageCase
 
-  alias EventStore.{Config, EventFactory, Storage, UUID}
+  alias EventStore.{Config, EventFactory, MonitoredServer, Storage, UUID, Wait}
   alias EventStore.Subscriptions.Subscription
 
   @conn TestEventStore.Postgrex
@@ -88,6 +88,40 @@ defmodule EventStore.Subscriptions.SubscriptionLockingTest do
       assert_receive_events([3])
     end
 
+    test "should finish catching up when the checkpoint advances before the notification", %{
+      event_store: event_store,
+      schema: schema,
+      subscription: subscription,
+      subscription_name: subscription_name
+    } do
+      assert_receive {:subscribed, ^subscription}
+      :ok = disconnect(subscription)
+
+      publisher = TestEventStore.EventStore.Notifications.Publisher
+      :ok = :sys.suspend(publisher)
+
+      try do
+        append_events_to_stream(event_store, 1)
+
+        :ok =
+          Storage.Subscription.ack_last_seen_event(@conn, "$all", subscription_name, 1,
+            schema: schema
+          )
+
+        :ok = reconnect(subscription)
+
+        Wait.until(fn ->
+          assert Subscription.last_seen(subscription) == 1
+          assert :sys.get_state(subscription).subscription.state == :subscribed
+        end)
+      after
+        :sys.resume(publisher)
+      end
+
+      append_events_to_stream(event_store, 1)
+      assert_receive_events([2])
+    end
+
     test "should subscribe after waiting `retry_interval`", %{
       event_store: event_store,
       subscription: subscription
@@ -103,6 +137,39 @@ defmodule EventStore.Subscriptions.SubscriptionLockingTest do
       # Should receive already sent, but not successfully ack'd events
       assert_receive_events([1, 2, 3])
     end
+  end
+
+  test "notifications should not multiply retries after another instance takes over", %{
+    subscription_name: name
+  } do
+    start_supervised!({TestEventStore, name: FirstStore, session_mode_pool: [max_restarts: 0]})
+    {:ok, first} = TestEventStore.subscribe_to_all_streams(name, self(), name: FirstStore)
+    assert_receive {:subscribed, ^first}
+
+    pool = MonitoredServer.current_pid(FirstStore.EventStore.AdvisoryLocks.Postgrex)
+    %{rows: [[pid]]} = Postgrex.query!(pool, "SELECT pg_backend_pid()", [])
+    %{rows: [[true]]} = Postgrex.query!(@conn, "SELECT pg_terminate_backend($1)", [pid])
+    Wait.until(5_000, fn -> assert :sys.get_state(first).subscription.state == :disconnected end)
+
+    {:ok, second} = TestEventStore.subscribe_to_all_streams(name, self())
+    assert_receive {:subscribed, ^second}
+
+    for number <- 1..3 do
+      append_events_to_stream(TestEventStore, 1)
+      assert_receive_events([number])
+      :ok = Subscription.ack(second, number)
+    end
+
+    Wait.until(fn -> assert :sys.get_state(first).subscription.data.last_received == 3 end)
+
+    locks = Process.whereis(FirstStore.EventStore.AdvisoryLocks)
+    :erlang.trace(first, true, [:send, :monotonic_timestamp])
+    assert_receive {:trace_ts, ^first, :send, _, ^locks, attempt1}
+    assert_receive {:trace_ts, ^first, :send, _, ^locks, attempt2}
+
+    # Allow for the millisecond resolution of the retry timer.
+    assert System.convert_time_unit(attempt2 - attempt1, :native, :millisecond) >= 999
+    refute_receive {:events, _}
   end
 
   describe "duplicate subscriptions" do
