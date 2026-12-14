@@ -18,7 +18,8 @@ defmodule EventStore.Subscriptions.Subscription do
     :stream_uuid,
     :subscription_name,
     :subscription,
-    :retry_interval
+    :retry_interval,
+    retry_pending: false
   ]
 
   def start_link(opts) do
@@ -99,16 +100,17 @@ defmodule EventStore.Subscriptions.Subscription do
 
   @impl GenServer
   def handle_info(:subscribe_to_stream, %Subscription{} = state) do
-    Logger.debug(describe(state) <> " subscribe to stream")
+    state = %Subscription{state | retry_pending: false}
 
-    %Subscription{subscription: subscription} = state
+    if state.subscription.state in [:initial, :disconnected] do
+      Logger.debug(describe(state) <> " subscribe to stream")
 
-    state =
-      subscription
-      |> SubscriptionFsm.subscribe()
-      |> apply_subscription_to_state(state)
+      subscription = SubscriptionFsm.subscribe(state.subscription)
 
-    {:noreply, state}
+      {:noreply, apply_subscription_to_state(subscription, state)}
+    else
+      {:noreply, state}
+    end
   end
 
   @impl GenServer
@@ -265,17 +267,15 @@ defmodule EventStore.Subscriptions.Subscription do
     handle_subscription_state(%Subscription{state | subscription: subscription})
   end
 
-  # Attempt to subscribe to an initial or disconnected subscription after a
-  # retry interval.
+  # Disconnected subscriptions still receive notifications. Keep the original
+  # retry deadline instead of starting another retry chain for each message.
   defp handle_subscription_state(
-         %Subscription{subscription: %SubscriptionFsm{state: fsm}} = state
+         %Subscription{subscription: %SubscriptionFsm{state: fsm}, retry_pending: false} = state
        )
        when fsm in [:initial, :disconnected] do
-    %Subscription{retry_interval: retry_interval} = state
+    Process.send_after(self(), :subscribe_to_stream, state.retry_interval)
 
-    _ref = Process.send_after(self(), :subscribe_to_stream, retry_interval)
-
-    state
+    %Subscription{state | retry_pending: true}
   end
 
   defp handle_subscription_state(

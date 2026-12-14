@@ -84,6 +84,10 @@ defmodule EventStore.MonitoredServer do
     GenServer.call(name, {__MODULE__, :monitors})
   end
 
+  def current_pid(name) do
+    GenServer.call(name, {__MODULE__, :current_pid})
+  end
+
   def init(%State{} = state) do
     Process.flag(:trap_exit, true)
 
@@ -105,6 +109,10 @@ defmodule EventStore.MonitoredServer do
     %State{monitors: monitors} = state
 
     {:reply, {:ok, monitors}, state}
+  end
+
+  def handle_call({__MODULE__, :current_pid}, _from, %State{} = state) do
+    {:reply, state.pid, state}
   end
 
   def handle_call(msg, from, %State{pid: nil} = state) do

@@ -98,9 +98,9 @@ defmodule EventStore.AdvisoryLocks do
 
   defp try_acquire_exclusive_lock(key, owner, timeout, %State{} = state) do
     %State{conn: conn, schema: schema} = state
+    opts = [schema: schema, timeout: timeout]
 
-    with :ok <-
-           Storage.Lock.try_acquire_exclusive_lock(conn, key, schema: schema, timeout: timeout) do
+    with :ok <- with_pool(conn, &Storage.Lock.try_acquire_exclusive_lock(&1, key, opts)) do
       {:ok, Lock.new(key, owner)}
     end
   end
@@ -153,6 +153,17 @@ defmodule EventStore.AdvisoryLocks do
   defp release_lock(key, %State{} = state) do
     %State{conn: conn, query_timeout: query_timeout, schema: schema} = state
 
-    Storage.Lock.unlock(conn, key, schema: schema, timeout: query_timeout)
+    with_pool(conn, &Storage.Lock.unlock(&1, key, schema: schema, timeout: query_timeout))
+  end
+
+  # DBConnection monitors the checkout target. The proxy survives a pool crash,
+  # so a checkout forwarded through it can wait forever for a lost reply.
+  defp with_pool(conn, fun) do
+    case MonitoredServer.current_pid(conn) do
+      nil -> {:error, :pool_unavailable}
+      pid -> fun.(pid)
+    end
+  catch
+    :exit, {_, {DBConnection.Holder, :checkout, _}} -> {:error, :pool_unavailable}
   end
 end

@@ -219,6 +219,7 @@ defmodule EventStore.Subscriptions.SubscriptionFsm do
           data
           | subscription_id: subscription_id,
             lock_ref: lock_ref,
+            last_received: max(data.last_received, last_ack),
             last_sent: last_ack,
             last_ack: last_ack
         }
